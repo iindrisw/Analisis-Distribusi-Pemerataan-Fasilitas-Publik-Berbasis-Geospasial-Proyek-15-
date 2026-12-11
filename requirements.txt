@@ -1,0 +1,7 @@
+pandas
+numpy
+geopandas
+shapely
+pyproj
+plotly>=5.24
+dash
