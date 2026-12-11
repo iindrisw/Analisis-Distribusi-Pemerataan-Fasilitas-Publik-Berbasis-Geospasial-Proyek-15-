@@ -1,10 +1,12 @@
-"""Proyek 15 - Public Facility Distribution Analysis (GeoPandas + Plotly).
+"""Proyek 15 - Public Facility Distribution Analysis (GeoPandas + Plotly + Dash).
 DATA SINTETIS: seluruh data dibangkitkan acak untuk demonstrasi. Bukan kondisi aktual.
-Jalankan:  python proyek15.py          -> data, hasil, 5 HTML + dashboard.html
-           python proyek15.py --dash   -> Dash app (filter dengan callback)
+Jalankan:  python proyek15.py          -> data, hasil, 5 HTML + ekspor CSV/GeoJSON
+           python proyek15.py --dash   -> Dash app (filter kategori & wilayah, KPI, grafik & panel insight)
 Ganti data sintetis dengan data nyata: lihat fungsi muat_data() & README.md."""
-import json, sys, os
-import numpy as np, pandas as pd, geopandas as gpd
+import json, os, sys
+import geopandas as gpd
+import numpy as np
+import pandas as pd
 import plotly.express as px
 from shapely.geometry import box
 
@@ -13,10 +15,11 @@ os.makedirs("data/raw", exist_ok=True)
 os.makedirs("data/processed", exist_ok=True)
 os.makedirs("output", exist_ok=True)
 
+
 # ---------- 1. Data sintetis (ganti dengan data nyata bila ada) ----------
 def buat_data_sintetis(seed=42, n=1200):
     rng = np.random.default_rng(seed)
-    x0, y0, step, k = 107.00, -6.50, 0.02, 6          # grid 6x6 = 36 wilayah fiktif
+    x0, y0, step, k = 107.00, -6.50, 0.02, 6  # grid 6x6 = 36 wilayah fiktif
     rows = []
     for i in range(k):
         for j in range(k):
@@ -46,7 +49,7 @@ def buat_data_sintetis(seed=42, n=1200):
         )))
     df = pd.concat(recs, ignore_index=True)
 
-    kotor = df.sample(15, random_state=1).copy()       # sisipkan data kotor
+    kotor = df.sample(15, random_state=1).copy()  # sisipkan data kotor
     kotor.loc[kotor.index[:5], "latitude"] = np.nan
     kotor.loc[kotor.index[5:8], "longitude"] = 999
     kotor.loc[kotor.index[8:10], "kapasitas"] = -5
@@ -54,10 +57,12 @@ def buat_data_sintetis(seed=42, n=1200):
     df.to_csv("data/raw/fasilitas.csv", index=False)
     return df, w
 
+
 def muat_data():
     if not os.path.exists("data/raw/fasilitas.csv"):
         return buat_data_sintetis()
     return pd.read_csv("data/raw/fasilitas.csv"), gpd.read_file("data/raw/wilayah.geojson")
+
 
 # ---------- 2. Cleaning + CRS ----------
 def bersihkan(df, w):
@@ -81,20 +86,23 @@ def bersihkan(df, w):
     w["luas_km2"] = w.to_crs(utm).area / 1e6
     return j, w, log
 
+
 # ---------- 3. Analisis ----------
 def gini(x):
     x = np.sort(np.asarray(x, float))
     n = len(x)
     return 0.0 if x.sum() == 0 else float((2 * np.arange(1, n + 1) - n - 1) @ x / (n * x.sum()))
 
+
 def peta_stat(j, w, kat=None):
     d = j if not kat or kat == "Semua" else j[j.kategori == kat]
     s = d.groupby("kode_wilayah").agg(jumlah=("nama", "size"), kapasitas=("kapasitas", "sum")).reset_index()
     p = w.merge(s, on="kode_wilayah", how="left")
-    p[["jumlah", "kapasitas"]] = p[["jumlah", "kapasitas"]].fillna(0)   # data sintetis: cakupan lengkap
+    p[["jumlah", "kapasitas"]] = p[["jumlah", "kapasitas"]].fillna(0)  # data sintetis: cakupan lengkap
     p["per_km2"] = p.jumlah / p.luas_km2
     p["per_1000"] = p.jumlah / p.jumlah_penduduk.where(p.jumlah_penduduk > 0) * 1000
     return p
+
 
 def pemerataan(j, w):
     r = []
@@ -109,60 +117,95 @@ def pemerataan(j, w):
         ))
     return pd.DataFrame(r).sort_values("gini_per_1000")
 
-# ---------- 4. Visualisasi ----------
-def figs(j, w, kat="Semua"):
-    d = j if kat == "Semua" else j[j.kategori == kat]
-    p = peta_stat(j, w, kat)
-    gj = json.loads(p.to_json())
-    c = dict(lat=float(w.geometry.centroid.y.mean()), lon=float(w.geometry.centroid.x.mean()))
 
-    f1 = px.scatter_map(
+# ---------- 4. Visualisasi (non-WebGL2: scatter_geo + choropleth) ----------
+def figs(j, w, kat="Semua", wil="Semua"):
+    w_sub = w if wil == "Semua" else w[w.nama_wilayah == wil]
+    d = j if kat == "Semua" else j[j.kategori == kat]
+    if wil != "Semua":
+        d = d[d.kode_wilayah.isin(w_sub.kode_wilayah)]
+
+    p = peta_stat(d, w_sub, "Semua")
+    gj = json.loads(p.to_json())
+    c = dict(lat=float(w_sub.geometry.centroid.y.mean()), lon=float(w_sub.geometry.centroid.x.mean()))
+    proj_scale = 4200 if wil != "Semua" else 1800
+
+    f1 = px.scatter_geo(
         d, lat="latitude", lon="longitude", color="kategori", hover_name="nama",
-        hover_data=["kapasitas"], center=c, zoom=11, opacity=0.75,
-        map_style="open-street-map", title="Sebaran Fasilitas (Data Sintetis)"
+        hover_data=["kapasitas"],
+        labels={"kategori": "Kategori", "kapasitas": "Kapasitas (unit)"},
+        title=f"Sebaran Fasilitas — {kat} | {wil} (Data Sintetis)"
+    )
+    f1.update_geos(
+        center=c,
+        projection_scale=proj_scale,
+        showcountries=True,
+        showland=True,
+        landcolor="#f8fafc",
+        coastlinecolor="#94a3b8",
+        lataxis_range=[-6.52, -6.36],
+        lonaxis_range=[106.98, 107.14],
     )
     f1.update_layout(height=420, margin=dict(l=10, r=10, t=45, b=10))
 
-    f2 = px.choropleth_map(
+    f2 = px.choropleth(
         p, geojson=gj, locations="kode_wilayah", featureidkey="properties.kode_wilayah",
         color="per_1000", hover_name="nama_wilayah", hover_data=["jumlah", "per_km2"],
-        center=c, zoom=11, opacity=0.72, color_continuous_scale="YlOrRd",
-        map_style="open-street-map", labels={"per_1000": "Fasilitas / 1000 pddk"},
+        color_continuous_scale="YlOrRd",
+        labels={"per_1000": "Fasilitas / 1000 pddk", "per_km2": "Fasilitas / km²", "jumlah": "Jumlah (unit)"},
         title="Fasilitas per 1000 Penduduk"
+    )
+    f2.update_geos(
+        center=c,
+        projection_scale=proj_scale,
+        fitbounds="locations",
+        visible=False,
     )
     f2.update_layout(height=420, margin=dict(l=10, r=10, t=45, b=10))
 
     ag = d.groupby(["kategori", "kode_wilayah"]).size().reset_index(name="jumlah")
     ag = ag.merge(w[["kode_wilayah", "nama_wilayah"]], on="kode_wilayah")
-    f3 = px.sunburst(ag, path=["kategori", "nama_wilayah"], values="jumlah", title="Kategori -> Wilayah")
+    f3 = (
+        px.sunburst(
+            ag, path=["kategori", "nama_wilayah"], values="jumlah",
+            labels={"jumlah": "Jumlah (unit)"}, title="Kategori -> Wilayah"
+        )
+        if not ag.empty
+        else px.sunburst(title="Kategori -> Wilayah (Tidak Ada Data)")
+    )
     f3.update_layout(height=400, margin=dict(l=10, r=10, t=45, b=10))
 
     f4 = px.bar(
         p.sort_values("per_1000", ascending=False), x="nama_wilayah", y="per_1000",
         labels={"per_1000": "Fasilitas / 1000 pddk", "nama_wilayah": "Wilayah"},
-        title="Rasio per Wilayah"
+        title="Rasio per Wilayah (per 1000 Penduduk)"
     )
     f4.update_layout(height=400, margin=dict(l=10, r=10, t=45, b=30), xaxis_tickangle=-35)
 
+    j_pie = j if wil == "Semua" else j[j.kode_wilayah.isin(w_sub.kode_wilayah)]
     f5 = px.pie(
-        j.groupby("kategori").size().reset_index(name="jumlah"),
+        j_pie.groupby("kategori").size().reset_index(name="jumlah"),
         names="kategori", values="jumlah", hole=0.35,
-        title="Komposisi Kategori (Seluruh Data)"
+        labels={"kategori": "Kategori", "jumlah": "Jumlah (unit)"},
+        title=f"Komposisi Kategori ({wil})"
     )
     f5.update_layout(height=400, margin=dict(l=10, r=10, t=45, b=10))
 
     kpi = dict(
         jumlah=int(len(d)),
-        per_km2=len(d) / w.luas_km2.sum(),
-        per_1000=len(d) / w.jumlah_penduduk.sum() * 1000
+        per_km2=len(d) / w_sub.luas_km2.sum(),
+        per_1000=len(d) / w_sub.jumlah_penduduk.sum() * 1000
     )
     return [f1, f2, f3, f4, f5], kpi, p
 
-# ---------- 5. Dash (filter kategori, KPI & grafik via callback) ----------
+
+# ---------- 5. Dash (filter kategori & wilayah, KPI, grafik & panel insight) ----------
 def jalankan_dash(j, w):
-    from dash import Dash, dcc, html, Input, Output
+    from dash import Dash, Input, Output, dcc, html
 
     app = Dash(__name__)
+    daftar_wilayah = ["Semua"] + sorted(w["nama_wilayah"].unique().tolist())
+
     card_style = {
         "backgroundColor": "#ffffff",
         "border": "1px solid #e2e8f0",
@@ -190,16 +233,50 @@ def jalankan_dash(j, w):
                         children=[
                             html.Div([
                                 html.H2("Pemerataan Fasilitas Publik", style={"margin": "0 0 4px 0", "color": "#0f172a"}),
-                                html.Div("Data sintetis untuk simulasi analisis geospasial — bukan kondisi aktual.", style={"fontSize": "13px", "color": "#475569"}),
+                                html.Div(
+                                    "Sumber data: Dataset sintetis (fasilitas.csv & wilayah.geojson, seed=42) — simulasi akademik, bukan kondisi aktual.",
+                                    style={"fontSize": "13px", "color": "#475569"},
+                                ),
                             ]),
-                            html.Span("DATA SINTETIS", style={"backgroundColor": "#fef3c7", "color": "#92400e", "padding": "4px 10px", "borderRadius": "999px", "fontSize": "12px", "fontWeight": "700"}),
+                            html.Span(
+                                "DATA SINTETIS",
+                                style={
+                                    "backgroundColor": "#fef3c7",
+                                    "color": "#92400e",
+                                    "padding": "4px 10px",
+                                    "borderRadius": "999px",
+                                    "fontSize": "12px",
+                                    "fontWeight": "700",
+                                },
+                            ),
                         ],
                     ),
-                    html.Div(style={"marginTop": "14px", "maxWidth": "340px"}, children=[
-                        html.Label("Filter Kategori", style={"fontSize": "13px", "fontWeight": "600", "color": "#334155", "display": "block", "marginBottom": "6px"}),
-                        dcc.Dropdown(["Semua"] + KATEGORI, "Semua", id="kat", clearable=False),
-                    ]),
+                    html.Div(
+                        style={"marginTop": "14px", "display": "flex", "gap": "14px", "flexWrap": "wrap"},
+                        children=[
+                            html.Div(style={"minWidth": "240px", "flex": "1", "maxWidth": "340px"}, children=[
+                                html.Label("Filter Kategori", style={"fontSize": "13px", "fontWeight": "600", "color": "#334155", "display": "block", "marginBottom": "6px"}),
+                                dcc.Dropdown(["Semua"] + KATEGORI, "Semua", id="kat", clearable=False),
+                            ]),
+                            html.Div(style={"minWidth": "240px", "flex": "1", "maxWidth": "340px"}, children=[
+                                html.Label("Filter Wilayah", style={"fontSize": "13px", "fontWeight": "600", "color": "#334155", "display": "block", "marginBottom": "6px"}),
+                                dcc.Dropdown(daftar_wilayah, "Semua", id="wil", clearable=False),
+                            ]),
+                        ],
+                    ),
                     html.Div(id="kpi", style={"display": "flex", "gap": "14px", "flexWrap": "wrap", "marginTop": "16px"}),
+                    html.Div(
+                        id="insight-panel",
+                        style={
+                            "marginTop": "14px",
+                            "backgroundColor": "#f0fdfa",
+                            "borderLeft": "4px solid #0f766e",
+                            "borderRadius": "6px",
+                            "padding": "12px 14px",
+                            "fontSize": "13.5px",
+                            "color": "#1e293b",
+                        },
+                    ),
                 ],
             ),
             html.Div(
@@ -216,28 +293,47 @@ def jalankan_dash(j, w):
     )
 
     @app.callback(
-        [Output("kpi", "children")] + [Output(f"g{i}", "figure") for i in range(5)],
-        Input("kat", "value"),
+        [Output("kpi", "children"), Output("insight-panel", "children")] + [Output(f"g{i}", "figure") for i in range(5)],
+        [Input("kat", "value"), Input("wil", "value")],
     )
-    def upd(kat):
-        fs, k, _ = figs(j, w, kat)
+    def upd(kat, wil):
+        fs, k, p = figs(j, w, kat, wil)
+        top = p.sort_values("per_1000", ascending=False).iloc[0]
+        kosong = int((p["jumlah"] == 0).sum())
+        nilai_gini = gini(p["per_1000"])
+
         t = [
             html.Div(style=kpi_box, children=[
                 html.Div("Jumlah Fasilitas", style={"fontSize": "12px", "color": "#64748b"}),
-                html.Div(f"{k['jumlah']}", style={"fontSize": "22px", "fontWeight": "700", "color": "#0f172a"}),
+                html.Div(f"{k['jumlah']} unit", style={"fontSize": "22px", "fontWeight": "700", "color": "#0f172a"}),
             ]),
             html.Div(style=kpi_box, children=[
                 html.Div("Fasilitas / km²", style={"fontSize": "12px", "color": "#64748b"}),
-                html.Div(f"{k['per_km2']:.2f}", style={"fontSize": "22px", "fontWeight": "700", "color": "#0f172a"}),
+                html.Div(f"{k['per_km2']:.2f} unit/km²", style={"fontSize": "22px", "fontWeight": "700", "color": "#0f172a"}),
             ]),
             html.Div(style=kpi_box, children=[
                 html.Div("Per 1000 Penduduk", style={"fontSize": "12px", "color": "#64748b"}),
-                html.Div(f"{k['per_1000']:.2f}", style={"fontSize": "22px", "fontWeight": "700", "color": "#0f172a"}),
+                html.Div(f"{k['per_1000']:.2f} / 1000 pddk", style={"fontSize": "22px", "fontWeight": "700", "color": "#0f172a"}),
             ]),
         ]
-        return [t] + fs
+
+        if wil == "Semua":
+            teks_insight = (
+                f"Rasio pelayanan tertinggi berada di {top['nama_wilayah']} ({top['per_1000']:.2f} fasilitas / 1000 penduduk, "
+                f"{int(top['jumlah'])} unit). Terdapat {kosong} dari {len(p)} wilayah tanpa fasilitas untuk pilihan ini, "
+                f"dengan indeks ketimpangan Gini sebesar {nilai_gini:.3f}."
+            )
+        else:
+            teks_insight = (
+                f"Pada {wil} (kategori '{kat}'), tercatat {k['jumlah']} unit fasilitas dengan kepadatan "
+                f"{k['per_km2']:.2f} unit/km² dan rasio {k['per_1000']:.2f} fasilitas / 1000 penduduk."
+            )
+
+        insight = [html.B(f"Panel Insight ({kat} | {wil}): ", style={"color": "#0f766e"}), html.Span(teks_insight)]
+        return [t, insight] + fs
 
     app.run(debug=False)
+
 
 if __name__ == "__main__":
     df, w = muat_data()
